@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 
 export interface HotkeyConfig {
@@ -76,12 +76,16 @@ export default function SettingsModal({ config, onSave, onClose }: Props) {
   const [cacheDir, setCacheDir] = useState<string>(config.cache_dir ?? '');
   const [previewPosition, setPreviewPosition] = useState<string>(config.preview_position ?? 'bottom_right');
   const [panModifier, setPanModifier] = useState<string>(config.pan_modifier ?? 'Shift');
+  // 保存成功时 update_hotkeys 已重新注册热键，卸载清理无需再重复启用一次
+  const restoreHotkeysRef = useRef(true);
 
   // 打开设置时临时禁用全局热键，避免录制时触发当前快捷键
   useEffect(() => {
     invoke('set_hotkeys_enabled', { enabled: false }).catch(console.error);
     return () => {
-      invoke('set_hotkeys_enabled', { enabled: true }).catch(console.error);
+      if (restoreHotkeysRef.current) {
+        invoke('set_hotkeys_enabled', { enabled: true }).catch(console.error);
+      }
     };
   }, []);
 
@@ -103,6 +107,7 @@ export default function SettingsModal({ config, onSave, onClose }: Props) {
   }, [recording]);
 
   const handleSave = async () => {
+    if (saving) return;
     setSaving(true);
     setError(null);
     try {
@@ -111,6 +116,7 @@ export default function SettingsModal({ config, onSave, onClose }: Props) {
       const latest = await invoke<AppConfig>('get_config');
       const next: AppConfig = { ...latest, hotkeys: values, hide_ui_on_capture: hideUi, preview_drag_mode: dragMode, preview_bg_mode: bgMode, cache_dir: cacheDir.trim(), preview_position: previewPosition, pan_modifier: panModifier };
       await invoke('update_hotkeys', { config: next });
+      restoreHotkeysRef.current = false;
       onSave(next);
       onClose();
     } catch (err) {
@@ -123,16 +129,22 @@ export default function SettingsModal({ config, onSave, onClose }: Props) {
     <div style={{
       position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)',
       display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100,
+      padding: 12, boxSizing: 'border-box',
     }}>
       <div style={{
-        background: '#1e2333', borderRadius: 12, padding: '20px 24px', width: 420,
+        background: '#1e2333', borderRadius: 12, padding: '18px 20px 16px',
+        width: 420, maxWidth: '100%', maxHeight: '100%', boxSizing: 'border-box',
         color: '#e0e0e0', fontFamily: 'system-ui, sans-serif',
+        display: 'flex', flexDirection: 'column', minHeight: 0,
+        boxShadow: '0 12px 40px rgba(0,0,0,0.5)',
       }}>
-        <h2 style={{ margin: '0 0 16px', fontSize: '1.2rem' }}>设置</h2>
-        <p style={{ margin: '0 0 12px', fontSize: '0.8rem', color: '#888' }}>
+        <h2 style={{ margin: '0 0 10px', fontSize: '1.2rem', flexShrink: 0 }}>设置</h2>
+        <p style={{ margin: '0 0 10px', fontSize: '0.8rem', color: '#888', flexShrink: 0 }}>
           点击某一行，然后按下新的组合键（必须含 Ctrl/Alt/Shift）。Esc 取消录制。
         </p>
 
+        {/* 可滚动内容区：默认 480x420 主窗下也能滚动查看并操作底部按钮 */}
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', paddingRight: 6, marginRight: -6 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {FIELDS.map(({ key, label }) => (
             <div key={key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
@@ -268,13 +280,18 @@ export default function SettingsModal({ config, onSave, onClose }: Props) {
             <option value="Alt">Alt</option>
           </select>
         </div>
+        </div>
 
-        {error && <p style={{ color: '#ff6b6b', fontSize: '0.8rem', marginTop: 12 }}>⚠️ {error}</p>}
+        {error && <p style={{ color: '#ff6b6b', fontSize: '0.8rem', marginTop: 10, flexShrink: 0 }}>⚠️ {error}</p>}
 
-        <div style={{ display: 'flex', gap: 10, marginTop: 18, justifyContent: 'flex-end' }}>
+        <div style={{ display: 'flex', gap: 10, marginTop: 14, justifyContent: 'flex-end', flexShrink: 0 }}>
           <button
-            onClick={() => { invoke('set_hotkeys_enabled', { enabled: true }).catch(() => {}); onClose(); }}
-            style={{ padding: '8px 18px', background: '#333', border: 'none', borderRadius: 6, color: '#ddd', cursor: 'pointer' }}
+            onClick={() => { if (!saving) onClose(); }}
+            disabled={saving}
+            style={{
+              padding: '8px 18px', background: '#333', border: 'none', borderRadius: 6,
+              color: '#ddd', cursor: saving ? 'default' : 'pointer', opacity: saving ? 0.5 : 1,
+            }}
           >取消</button>
           <button
             onClick={handleSave}

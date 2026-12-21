@@ -2,20 +2,12 @@ use super::AppConfig;
 use super::config;
 use super::clipboard;
 use super::hotkey;
-use tauri::AppHandle;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 #[tauri::command]
-pub async fn get_config() -> Result<AppConfig, String> {
-    let path = config::config_path();
-    if path.exists() {
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("读取配置失败: {}", e))?;
-        serde_json::from_str(&content)
-            .map_err(|e| format!("解析配置失败: {}", e))
-    } else {
-        Ok(AppConfig::default())
-    }
+pub async fn get_config(app: tauri::AppHandle) -> Result<AppConfig, String> {
+    // 与启动时一致：解析失败回退默认配置（不回写），避免损坏的 config.json 锁死设置界面
+    Ok(config::load_config(&app).unwrap_or_default())
 }
 
 #[tauri::command]
@@ -31,6 +23,7 @@ pub async fn copy_to_clipboard(image_path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn save_to_file(
+    app: tauri::AppHandle,
     image_path: String,
     dest_path: Option<String>,
     format: Option<String>,
@@ -39,42 +32,64 @@ pub async fn save_to_file(
     let img = image::open(src)
         .map_err(|e| format!("加载图片失败: {}", e))?;
 
-    let dest = match dest_path {
-        Some(p) => std::path::PathBuf::from(p),
-        None => {
-            let config = AppConfig::default();
-            let now = chrono::Local::now();
-            let filename = format!(
-                "screenshot_{}.{}",
-                now.format("%Y%m%d_%H%M%S"),
-                format.as_deref().unwrap_or(&config.save.format)
-            );
-            std::path::PathBuf::from(&config.save.path).join(filename)
-        }
+    // 读取用户配置（保存目录/默认格式），而不是固定用默认值
+    let cfg = config::load_config(&app).unwrap_or_default();
+
+    // 归一化输出格式：显式参数 > 目标路径扩展名（仅受支持的 png/jpg/jpeg/webp）> 配置默认格式
+    let explicit_format = format.is_some();
+    let inferred_ext = dest_path
+        .as_ref()
+        .map(std::path::Path::new)
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let inferred_supported = matches!(
+        inferred_ext.as_deref(),
+        Some("jpg") | Some("jpeg") | Some("webp") | Some("png")
+    );
+    let requested = format
+        .as_ref()
+        .map(|f| f.to_ascii_lowercase())
+        .or_else(|| if inferred_supported { inferred_ext.clone() } else { None })
+        .unwrap_or_else(|| cfg.save.format.to_ascii_lowercase());
+    let ext = match requested.as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        _ => "png",
     };
 
-    let out_format = format
-        .unwrap_or_else(|| "png".to_string());
+    let dest = match dest_path {
+        Some(p) => {
+            let pb = std::path::PathBuf::from(p);
+            // 无显式 format 且扩展名受支持 → 保留原路径；否则（无扩展名/未知扩展名/显式 format）统一改扩展名
+            if !explicit_format && inferred_supported {
+                pb
+            } else {
+                pb.with_extension(ext)
+            }
+        }
+        None => {
+            let now = chrono::Local::now();
+            // 精确到毫秒 + 短随机后缀：避免同一秒内连续截图互相覆盖或并发写坏
+            let uid = uuid::Uuid::new_v4().simple().to_string();
+            let filename = format!(
+                "screenshot_{}_{}.{}",
+                now.format("%Y%m%d_%H%M%S_%3f"),
+                &uid[..6],
+                ext
+            );
+            std::path::PathBuf::from(&cfg.save.path).join(filename)
+        }
+    };
 
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建目录失败: {}", e))?;
     }
 
-    match out_format.as_str() {
-        "jpg" | "jpeg" => {
-            img.save(dest.with_extension("jpg"))
-                .map_err(|e| format!("保存失败: {}", e))?;
-        }
-        "webp" => {
-            img.save(dest.with_extension("webp"))
-                .map_err(|e| format!("保存失败: {}", e))?;
-        }
-        _ => {
-            img.save(&dest)
-                .map_err(|e| format!("保存失败: {}", e))?;
-        }
-    }
+    // image::save 依据扩展名（png / jpg / webp）选择编码器
+    img.save(&dest)
+        .map_err(|e| format!("保存失败: {}", e))?;
 
     Ok(dest.to_string_lossy().to_string())
 }

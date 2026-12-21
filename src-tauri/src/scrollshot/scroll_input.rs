@@ -13,6 +13,15 @@ impl ScrollInput {
         Self { current_hwnd: None }
     }
 
+    /// 读取当前光标屏幕坐标（物理像素），用于自动模式结束后恢复用户光标位置
+    pub fn cursor_pos(&self) -> Result<(i32, i32), String> {
+        let mut point = POINT::default();
+        unsafe {
+            GetCursorPos(&mut point).map_err(|e| format!("获取光标位置失败: {:?}", e))?;
+        }
+        Ok((point.x, point.y))
+    }
+
     pub fn move_to(&self, x: i32, y: i32) -> Result<(), String> {
         unsafe {
             SetCursorPos(x, y).map_err(|e| format!("移动光标失败: {:?}", e))?;
@@ -71,7 +80,7 @@ impl ScrollInput {
             let mut point = POINT::default();
             GetCursorPos(&mut point).map_err(|_| "获取光标失败".to_string())?;
             // ScreenToClient returns BOOL in windows-rs
-            ScreenToClient(hwnd, &mut point).ok();
+            let _ = ScreenToClient(hwnd, &mut point);
             let lparam = LPARAM((point.y as isize) << 16 | (point.x as isize));
 
             let _ = SendMessageW(hwnd, WM_MOUSEWHEEL, wparam, lparam);

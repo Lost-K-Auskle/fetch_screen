@@ -88,7 +88,6 @@ pub fn save_to_cache_jpeg(img: &DynamicImage, prefix: &str) -> Result<std::path:
 
 /// 将图像编码为 JPEG 的 data URL（base64），供 overlay 直接显示，规避 asset 协议问题
 pub fn encode_jpeg_data_url(img: &DynamicImage) -> Result<String, String> {
-    use std::io::Write;
     let mut buf = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
         .map_err(|e| format!("JPEG 编码失败: {}", e))?;

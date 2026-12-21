@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 /// Register all global hotkeys (non-fatal if any fail)
@@ -72,20 +72,20 @@ pub fn register_global_hotkeys(app: &AppHandle) -> Result<(), String> {
                 if evt.state != ShortcutState::Pressed {
                     return;
                 }
+                // 长按自动重复已由 global-hotkey 注册时的 MOD_NOREPEAT 屏蔽，这里不需要时间窗口去抖
+                //（时间窗口会误吞用户快速连按的第二次切换）。
                 log::info!("贴图穿透热键触发");
-                // 切换当前贴图窗口的鼠标穿透
-                let state = app.state::<crate::capture::commands::CaptureState>();
-                let label = state.current_pin_label.lock().unwrap().clone();
-                let current = *state.pin_passthrough.lock().unwrap();
-                if let Some(label) = label {
-                    if let Some(win) = app.get_webview_window(&label) {
-                        let new = !current;
-                        let _ = win.set_ignore_cursor_events(new);
-                        *state.pin_passthrough.lock().unwrap() = new;
-                        let _ = win.emit("pin:passthrough", new);
-                        log::info!("贴图穿透切换为: {}", new);
+                // 热键回调运行在主线程（WM_HOTKEY 处理器内，插件还持有 shortcuts_ 锁）：
+                // Tauri 文档明确 Windows 上在同步事件处理器里创建 WebviewWindow 会死锁（wry#583），
+                // 所以放到独立线程执行（与按钮的 async 命令路径一致，开启穿透时会建把手窗口）。
+                // toggle_pin_passthrough 内部持锁完成"读状态→取反→应用"，并发/连按不会丢切换。
+                let app: tauri::AppHandle = app.clone();
+                std::thread::spawn(move || {
+                    match crate::capture::commands::toggle_pin_passthrough(&app, None) {
+                        Ok(new) => log::info!("贴图穿透切换为: {}", new),
+                        Err(e) => log::warn!("贴图穿透切换失败: {}", e),
                     }
-                }
+                });
             }) {
                 Ok(_) => log::info!("已注册贴图穿透热键: {}", name),
                 Err(e) => log::warn!("注册贴图穿透热键失败: {}", e),

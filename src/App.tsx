@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { listen, emit } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useScreenshotStore } from './stores/screenshotStore';
 import SettingsModal, { AppConfig } from './components/SettingsModal';
@@ -13,6 +13,9 @@ interface RegionCompletePayload {
   y: number;
   width: number;
   height: number;
+  intent?: OverlayIntent;
+  /** 后端流程代次（complete_overlay 随事件下发）；供滚动选区确认后的后续步骤校验是否被新流程取代 */
+  flow_token?: number | null;
 }
 
 // —— 简约主题：单一中性色板 + 一个克制的主色，hover 才点亮 ——
@@ -94,10 +97,11 @@ function App() {
       startRegionCapture();
     });
 
-    // 全屏选区覆盖层的结果
+    // 全屏选区覆盖层的结果（按事件自带的 intent 分流，不用可能被其它事件改写的共享 ref）
     add('region:complete', (event) => {
       const payload = event.payload as RegionCompletePayload;
-      if (overlayIntent.current === 'scroll') {
+      const intent = payload.intent ?? overlayIntent.current;
+      if (intent === 'scroll') {
         handleScrollRegionConfirmed(payload);
       } else {
         handleRegionComplete(payload.path);
@@ -106,13 +110,15 @@ function App() {
     });
     add('region:cancelled', () => {
       overlayIntent.current = 'region';
-      getCurrentWindow().show().catch(() => {});
+      invoke('clear_overlay_state').catch(() => {});
+      invoke('restore_main_window').catch(() => getCurrentWindow().show().catch(() => {}));
     });
 
-    // 滚动截图完成 → 显示预览
-    add('scroll:done', (event) => {
+    // 滚动截图完成 → 显示预览（直接监听后端 scroll:complete，不依赖工具栏转发，
+    // 这样工具栏被 Alt+F4 关闭时结果也不会丢、主窗口也能恢复）
+    add('scroll:complete', (event) => {
       const { path } = event.payload as { path: string };
-      getCurrentWindow().show().catch(() => {});
+      invoke('restore_main_window').catch(() => getCurrentWindow().show().catch(() => {}));
       invoke('show_preview', { imagePath: path }).catch((err) => {
         console.error('显示预览失败:', err);
         setError(`显示预览失败: ${err}`);
@@ -122,16 +128,25 @@ function App() {
       invoke('save_to_file', { imagePath: path, destPath: null, format: null }).catch(() => {});
     });
 
+    // 滚动截图失败（后端 scroll:error，或工具栏启动失败时前端转发的错误）
+    add('scroll:error', (event) => {
+      const msg = (event.payload as { message?: string } | undefined)?.message ?? '未知错误';
+      invoke('restore_main_window').catch(() => getCurrentWindow().show().catch(() => {}));
+      setSuccess(null);
+      setError(`滚动截图失败: ${msg}`);
+    });
+
     return () => {
       cancelled = true;
       unlisteners.forEach((fn) => fn());
     };
   }, []);
 
-  // 开始区域截图：打开全屏选区覆盖层
+  // 开始区域截图：打开全屏选区覆盖层（intent 告诉覆盖层确认后是裁剪还是仅取选区坐标）
   const startRegionCapture = useCallback(async () => {
     try {
-      await invoke('open_region_overlay');
+      // 返回 false 表示已有选区覆盖层，请求被忽略（不会产生新流程）
+      await invoke<boolean>('open_region_overlay', { intent: overlayIntent.current });
       setError(null);
     } catch (err) {
       console.error('打开选区覆盖层失败:', err);
@@ -161,6 +176,11 @@ function App() {
 
   // 区域截图完成（来自全屏选区覆盖层）
   const handleRegionComplete = useCallback(async (regionPath: string) => {
+    if (!regionPath) {
+      setError('区域截图失败：未生成图片');
+      invoke('restore_main_window').catch(() => getCurrentWindow().show().catch(() => {}));
+      return;
+    }
     store.setLastScreenshotPath(regionPath);
     setError(null);
     setSuccess('区域截图完成');
@@ -171,19 +191,24 @@ function App() {
     // 剪贴板已由后端自动复制
     invoke('save_to_file', { imagePath: regionPath, destPath: null, format: null })
       .catch((err) => { console.error('保存失败:', err); setError(`保存失败: ${err}`); });
-    try { await getCurrentWindow().show(); } catch { /* ignore */ }
+    // 恢复主窗口并清除 WDA_EXCLUDEFROMCAPTURE（后端统一处理，避免残留截屏排除属性）
+    invoke('restore_main_window').catch(() => getCurrentWindow().show().catch(() => {}));
   }, [store]);
 
   // 滚动截图选区确认 → 隐藏主窗口 → 开进度窗口 → 启动后端捕获
+  // 后端用 flow token 校验所有权：若期间有被接受的新截图流程（区域/全屏）启动，后续命令返回
+  // “流程已过期”，旧续体静默退出，不会叠到新流程上；被忽略的重复请求不会递增代次。
   const handleScrollRegionConfirmed = useCallback(async (payload: RegionCompletePayload) => {
     setError(null);
-    // 隐藏主窗口（避免出现在后续截帧中）；除非用户在设置里关闭了"截图时隐藏 UI"
+    const flowToken = payload.flow_token ?? null;
+    // 滚动模式不裁剪：释放选区覆盖层的整幅底图内存
+    invoke('clear_overlay_state').catch(() => {});
+    // 隐藏主窗口（避免出现在后续截帧中）；后端按配置 hide_ui_on_capture 决定是否隐藏
     try {
-      const cfg = await invoke<AppConfig>('get_config');
-      if (cfg?.hide_ui_on_capture !== false) {
-        await getCurrentWindow().hide();
-      }
-    } catch { /* ignore */ }
+      await invoke<boolean>('hide_main_window');
+    } catch {
+      try { await getCurrentWindow().hide(); } catch { /* ignore */ }
+    }
 
     // 打开选区边框浮层（点击穿透，边滚边看选区）
     try {
@@ -192,9 +217,11 @@ function App() {
         y: payload.y,
         width: payload.width,
         height: payload.height,
+        flowToken,
       });
     } catch (err) {
       console.error('打开选区边框失败:', err);
+      if (String(err).includes('流程已过期')) return; // 已被新截图流程取代，静默退出
     }
 
     // 打开进度浮层
@@ -204,11 +231,17 @@ function App() {
         y: payload.y,
         width: payload.width,
         height: payload.height,
+        flowToken,
       });
     } catch (err) {
       console.error('打开进度窗口失败:', err);
-      setError(`打开进度窗口失败: ${err}`);
-      try { await getCurrentWindow().show(); } catch { /* ignore */ }
+      if (String(err).includes('流程已过期')) return; // 已被新截图流程取代，静默退出
+      const msg = `打开进度窗口失败: ${err}`;
+      // 通过 scroll:error 关闭已打开的选区边框浮层；同时直接更新状态，不依赖事件回环
+      emit('scroll:error', { message: msg }).catch(() => {});
+      setSuccess(null);
+      setError(`滚动截图失败: ${msg}`);
+      invoke('restore_main_window').catch(() => getCurrentWindow().show().catch(() => {}));
     }
   }, []);
 

@@ -1,6 +1,5 @@
 import ReactDOM from 'react-dom/client';
 import App from './App';
-import PinWindow from './pages/pin/PinWindow';
 import FullscreenOverlay from './pages/overlay/FullscreenOverlay';
 import PreviewWindow from './pages/preview/PreviewWindow';
 import ScrollCaptureToolbar from './pages/overlay/ScrollCaptureToolbar';
@@ -9,10 +8,6 @@ import ScrollRegionFrame from './pages/overlay/ScrollRegionFrame';
 // 根据 URL pathname 判断当前窗口类型
 function Router() {
   const pathname = window.location.pathname;
-
-  if (pathname.includes('pin.html')) {
-    return <PinWindow />;
-  }
 
   if (pathname.includes('overlay.html')) {
     return <FullscreenOverlay />;

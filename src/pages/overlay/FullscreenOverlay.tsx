@@ -12,6 +12,8 @@ import { emit } from '@tauri-apps/api/event';
  */
 interface OverlayPayload {
   image_path: string;
+  /** "region" | "scroll"（滚动长截图先选区） */
+  intent?: string;
   origin_x: number; origin_y: number;
   width: number; height: number;
   image_data_url: string;
@@ -77,19 +79,30 @@ export default function FullscreenOverlay() {
   const [selSnapshot, setSelSnapshot] = useState<Selection | null>(null);
   const [hoverHandle, setHoverHandle] = useState<ResizeHandle | null>(null);
   const [hoverInside, setHoverInside] = useState(false);
+  const [intent, setIntent] = useState<'region' | 'scroll'>('region');
 
   const bgRef = useRef<HTMLCanvasElement>(null);
   const magRef = useRef<HTMLCanvasElement>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const selectionRef = useRef<Selection | null>(null);
+  // 防止 Enter/按钮连点或与 Esc 并发导致重复裁剪/重复发事件
+  const closingRef = useRef(false);
 
   // 取走待显示的截图
   useEffect(() => {
     getCurrentWindow().setFocus().catch(() => {});
     window.focus();
+    const abort = () => {
+      if (closingRef.current) return;
+      closingRef.current = true;
+      // 提前退出时必须通知主窗口恢复显示（否则主窗口保持隐藏）
+      emit('region:cancelled', {}).catch(() => {});
+      getCurrentWindow().close().catch(() => {});
+    };
     invoke<OverlayPayload | null>('get_overlay_payload')
       .then((payload) => {
-        if (!payload) { getCurrentWindow().close().catch(() => {}); return; }
+        if (!payload) { abort(); return; }
+        setIntent(payload.intent === 'scroll' ? 'scroll' : 'region');
         const image = new Image();
         image.onload = () => {
           imgRef.current = image;
@@ -97,22 +110,33 @@ export default function FullscreenOverlay() {
           getCurrentWindow().show().catch(() => {});
           getCurrentWindow().setFocus().catch(() => {});
         };
-        image.onerror = () => console.error('预览图加载失败');
+        image.onerror = () => {
+          console.error('预览图加载失败');
+          abort();
+        };
         image.src = payload.image_data_url;
       })
-      .catch(console.error);
+      .catch((err) => {
+        console.error(err);
+        abort();
+      });
   }, []);
 
   // 同步 selection 到 ref（供 mousemove 放大镜/hover 无闭包使用）
   useEffect(() => { selectionRef.current = selection; }, [selection]);
 
-  // CSS -> 图像像素坐标
+  // CSS -> 图像像素坐标（夹在图像范围内，避免选区越界导致显示与裁剪不一致）
   const toImagePos = useCallback((clientX: number, clientY: number): Pos => {
     const c = bgRef.current;
     if (!c) return { x: 0, y: 0 };
     const r = c.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) return { x: 0, y: 0 };
-    return { x: (clientX - r.left) * (c.width / r.width), y: (clientY - r.top) * (c.height / r.height) };
+    const x = (clientX - r.left) * (c.width / r.width);
+    const y = (clientY - r.top) * (c.height / r.height);
+    return {
+      x: Math.max(0, Math.min(c.width, x)),
+      y: Math.max(0, Math.min(c.height, y)),
+    };
   }, []);
 
   // ====== 底层 canvas：遮罩 + 选区 + 8 个调整手柄（仅 selection 变化时重绘） ======
@@ -268,9 +292,16 @@ export default function FullscreenOverlay() {
       const h = Math.abs(pos.y - dragStart.y);
       setSelection({ x, y, width: w, height: h });
     } else if (mode === 'move' && selSnapshot) {
+      const c = bgRef.current;
       const dx = pos.x - dragStart.x;
       const dy = pos.y - dragStart.y;
-      setSelection({ x: selSnapshot.x + dx, y: selSnapshot.y + dy, width: selSnapshot.width, height: selSnapshot.height });
+      let nx = selSnapshot.x + dx;
+      let ny = selSnapshot.y + dy;
+      if (c) {
+        nx = Math.max(0, Math.min(Math.max(0, c.width - selSnapshot.width), nx));
+        ny = Math.max(0, Math.min(Math.max(0, c.height - selSnapshot.height), ny));
+      }
+      setSelection({ x: nx, y: ny, width: selSnapshot.width, height: selSnapshot.height });
     } else if (mode === 'resize' && selSnapshot && resizeHandle) {
       setSelection(applyResize(selSnapshot, resizeHandle, pos.x, pos.y));
     }
@@ -283,21 +314,38 @@ export default function FullscreenOverlay() {
 
   // 确认 / 取消
   const finish = useCallback(async (r: Selection) => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    const region = {
+      x: Math.round(r.x),
+      y: Math.round(r.y),
+      width: Math.max(1, Math.round(r.width)),
+      height: Math.max(1, Math.round(r.height)),
+    };
     try {
-      const path = await invoke<string>('capture_region', {
-        region: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
-      });
-      await emit('region:complete', {
-        path, x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height),
-      });
+      let path = '';
+      // 滚动长截图只需选区坐标：不要把选区再裁剪成 region 文件（否则残留多余文件并覆盖剪贴板）
+      if (intent !== 'scroll') {
+        path = await invoke<string>('capture_region', { region });
+      }
+      // 先隐藏全屏选区叠加层并等待 DWM 重合成，再交接流程：
+      // 否则后续滚动截帧的第一帧会抓到蓝色选区边框/尺寸标签/手柄（DWM 合成窗口会被屏幕 BitBlt 捕获），
+      // 基准帧带边框而后续帧干净 → 重叠校验失败误报“滚动太快”。
+      try { await getCurrentWindow().hide(); } catch { /* ignore */ }
+      await new Promise((r) => setTimeout(r, 70));
+      // 交接标记与 region:complete 广播在后端同一命令内原子完成：
+      // 标记后窗口销毁不再按异常关闭处理；标记前崩溃则 Destroyed 仍会恢复主窗口
+      await invoke('complete_overlay', { path, ...region, intent });
     } catch (err) {
       console.error('裁剪失败:', err);
       await emit('region:cancelled', {});
     }
     try { await getCurrentWindow().close(); } catch { /* ignore */ }
-  }, []);
+  }, [intent]);
 
   const cancel = useCallback(async () => {
+    if (closingRef.current) return;
+    closingRef.current = true;
     try { await emit('region:cancelled', {}); } catch { /* ignore */ }
     try { await getCurrentWindow().close(); } catch { /* ignore */ }
   }, []);
@@ -389,7 +437,9 @@ export default function FullscreenOverlay() {
 
       {img && mode === 'idle' && !selection && (
         <div style={{ position: 'fixed', top: 20, left: '50%', transform: 'translateX(-50%)', background: 'rgba(0,0,0,0.7)', color: '#ccc', padding: '7px 18px', borderRadius: 8, fontSize: 13, zIndex: 10, pointerEvents: 'none', border: '1px solid rgba(255,255,255,0.1)' }}>
-          拖拽框选区域 · 拖动选区可移动 · 拖拽边角可调整 · Enter 确认 · Esc 取消
+          {intent === 'scroll'
+            ? '拖拽框选滚动区域 · 拖动选区可移动 · 拖拽边角可调整 · Enter 确认 · Esc 取消'
+            : '拖拽框选区域 · 拖动选区可移动 · 拖拽边角可调整 · Enter 确认 · Esc 取消'}
         </div>
       )}
     </div>

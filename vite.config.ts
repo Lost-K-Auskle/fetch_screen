@@ -19,7 +19,6 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, 'index.html'),
-        pin: resolve(__dirname, 'pin.html'),
         overlay: resolve(__dirname, 'overlay.html'),
         preview: resolve(__dirname, 'preview.html'),
         pinhandle: resolve(__dirname, 'pinhandle.html'),

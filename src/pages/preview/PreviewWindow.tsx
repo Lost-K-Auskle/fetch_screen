@@ -12,6 +12,14 @@ interface PreviewPayload {
   data_url: string;
 }
 
+/** 计算 cover 适配尺寸与居中平移（复用于初始化和“重置缩放”） */
+function computeFit(size: { w: number; h: number }, natural: { w: number; h: number }) {
+  const fs = Math.max(size.w / natural.w, size.h / natural.h);
+  const w = natural.w * fs;
+  const h = natural.h * fs;
+  return { fit: { w, h }, pan: { x: (size.w - w) / 2, y: (size.h - h) / 2 } };
+}
+
 export default function PreviewWindow() {
   const [payload, setPayload] = useState<PreviewPayload | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -35,6 +43,8 @@ export default function PreviewWindow() {
   // 供 Delete 键等异步回调读取最新 payload（避免闭包抓到初始 null）
   const payloadRef = useRef<PreviewPayload | null>(null);
   useEffect(() => { payloadRef.current = payload; }, [payload]);
+  // 供键盘事件（按 0 复位）读取最新 resetView（避免闭包捕获旧 size/natural）
+  const resetViewRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     invoke<PreviewPayload | null>('get_preview_payload')
@@ -76,33 +86,61 @@ export default function PreviewWindow() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // 监听后端（穿透热键）触发的穿透状态变化
+  // 监听后端（穿透命令/热键）触发的穿透状态变化。
+  // Tauri v2 的 emit 是全局广播，payload 带 label：只接受发给本窗口的事件（兼容旧的 bool 负载）。
   useEffect(() => {
     let un: (() => void) | null = null;
-    listen<boolean>('pin:passthrough', (e) => setPassthrough(e.payload)).then((fn) => { un = fn; });
-    return () => { un?.(); };
+    let disposed = false;
+    listen<{ label?: string; enabled?: boolean } | boolean>('pin:passthrough', (e) => {
+      const p = e.payload;
+      if (typeof p === 'boolean') {
+        setPassthrough(p);
+        return;
+      }
+      if (!p || typeof p.enabled !== 'boolean') return;
+      if (p.label !== undefined && p.label !== getCurrentWindow().label) return;
+      setPassthrough(p.enabled);
+    }).then((fn) => {
+      if (disposed) fn();
+      else un = fn;
+    });
+    return () => {
+      disposed = true;
+      un?.();
+    };
   }, []);
 
   // 穿透/交互切换（穿透后点击会落到下层窗口，用全局热键 Ctrl+Shift+P 切回）
   const handlePassthrough = async () => {
     try {
-      const next = await invoke<boolean>('set_pin_passthrough', { enabled: !passthrough });
+      // 传本窗口 label：多浮窗时只切换发起操作的窗口，而不是全局"最新浮窗"
+      const next = await invoke<boolean>('set_pin_passthrough', {
+        enabled: !passthrough,
+        label: getCurrentWindow().label,
+      });
       setPassthrough(next);
     } catch (err) {
       console.error('切换穿透失败:', err);
     }
   };
 
-  // 根据容器尺寸 + 图片原始尺寸，计算 fit 基准尺寸并居中
+  // 根据容器尺寸 + 图片原始尺寸，计算 fit 基准尺寸并居中（cover：填满浮窗，超出部分可缩放/平移查看）
   useEffect(() => {
     if (!natural) return;
-    // cover：图片填满浮窗（超出部分裁剪，可缩放/方向键平移查看）
-    const fs = Math.max(size.w / natural.w, size.h / natural.h);
-    const fw = natural.w * fs;
-    const fh = natural.h * fs;
-    setFit({ w: fw, h: fh });
-    setPan({ x: (size.w - fw) / 2, y: (size.h - fh) / 2 });
+    const v = computeFit(size, natural);
+    setFit(v.fit);
+    setPan(v.pan);
   }, [size, natural]);
+
+  // 复位缩放与平移：回到 100% 适配居中（左下角百分比按钮 / 右上角 ↺ / 按 0 键均可触发）
+  const resetView = () => {
+    if (!natural) return;
+    const v = computeFit(size, natural);
+    setFit(v.fit);
+    setZoom(1);
+    setPan(v.pan);
+  };
+  resetViewRef.current = resetView;
 
   // 置顶：把当前浮窗切换为置顶/取消置顶（不新建窗口）
   const handlePin = async () => {
@@ -150,7 +188,7 @@ export default function PreviewWindow() {
   // - left_drag（默认）: 单左键 → 拖窗; Shift+左键 → 平移
   // - shift_drag: 单左键 → 平移; Shift+左键 → 拖窗
   const handleDragMouseDown = (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest('button, input')) return;
+    if ((e.target as HTMLElement).closest('button, input, [data-no-passthrough]')) return;
     if (e.button !== 0) return;
     // 平移修饰键可自定义：Shift（默认）/ Ctrl / Alt
     const modHeld = panModifier === 'Ctrl' ? e.ctrlKey : panModifier === 'Alt' ? e.altKey : e.shiftKey;
@@ -192,9 +230,14 @@ export default function PreviewWindow() {
     setZoom(newZoom);
   };
 
-  // 方向键平移图片
+  // 方向键平移图片；按 0 重置缩放与位置
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === '0') {
+        e.preventDefault();
+        resetViewRef.current();
+        return;
+      }
       const step = 30;
       switch (e.key) {
         case 'ArrowUp': setPan((p) => ({ ...p, y: p.y + step })); break;
@@ -216,7 +259,11 @@ export default function PreviewWindow() {
       onMouseDown={handleDragMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
-      onDoubleClick={handlePassthrough}
+      onDoubleClick={(e) => {
+        // 透明度滑块/按钮上的双击不触发穿透切换
+        if ((e.target as HTMLElement).closest('button, input, [data-no-passthrough]')) return;
+        handlePassthrough();
+      }}
       onWheel={handleWheel}
       style={{
         width: '100vw', height: '100vh', position: 'relative',
@@ -250,22 +297,33 @@ export default function PreviewWindow() {
         )}
       </div>
 
-      {/* 缩放指示 */}
+      {/* 缩放指示：点击复位 100% 并居中 */}
       {loaded && (
-        <div style={{
-          position: 'absolute', bottom: 22, left: 6, zIndex: 5,
-          color: 'rgba(255,255,255,0.5)', fontSize: 10, pointerEvents: 'none',
-        }}>
-          {Math.round(zoom * 100)}%
-        </div>
+        <button
+          type="button"
+          title="重置缩放与位置（快捷键 0）"
+          onClick={(e) => { e.stopPropagation(); resetView(); }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          style={{
+            position: 'absolute', bottom: 22, left: 6, zIndex: 5,
+            color: zoom === 1 ? 'rgba(255,255,255,0.55)' : '#9fc3ff',
+            fontSize: 10, lineHeight: 1.4, padding: '1px 5px',
+            background: 'rgba(0,0,0,0.35)',
+            border: '1px solid rgba(255,255,255,0.12)', borderRadius: 4,
+            cursor: 'pointer',
+          }}
+        >
+          {Math.round(zoom * 100)}% ↺
+        </button>
       )}
 
-      {/* 透明度拖拉条 */}
+      {/* 透明度拖拉条（data-no-passthrough：拖窗/双击穿透都排除该区域） */}
       {loaded && (
-        <div style={{
+        <div data-no-passthrough="true" style={{
           position: 'absolute', bottom: 2, left: '50%', transform: 'translateX(-50%)',
           display: 'flex', alignItems: 'center', gap: 4, zIndex: 5,
           background: 'rgba(0,0,0,0.35)', padding: '1px 6px', borderRadius: 8,
+          boxSizing: 'border-box', maxWidth: 'calc(100vw - 12px)',
         }}>
           <input
             type="range"
@@ -274,27 +332,33 @@ export default function PreviewWindow() {
             step={0.05}
             value={opacity}
             onChange={(e) => setOpacity(Number(e.target.value))}
-            style={{ width: 90, accentColor: '#5b8cff', cursor: 'pointer', margin: 0 }}
+            style={{ width: 90, flex: '1 1 90px', minWidth: 0, accentColor: '#5b8cff', cursor: 'pointer', margin: 0 }}
           />
-          <span style={{ color: 'rgba(255,255,255,0.6)', fontSize: 9 }}>{Math.round(opacity * 100)}%</span>
+          <span style={{ color: 'rgba(255,255,255,0.6)', fontSize: 9, flexShrink: 0 }}>{Math.round(opacity * 100)}%</span>
         </div>
       )}
 
-      {/* 穿透提示 */}
+      {/* 穿透提示（放在右上角按钮行下方；窄窗只显示热键本身，避免热键被省略号截断） */}
       {passthrough && (
-        <div style={{
-          position: 'absolute', top: 6, left: 6, zIndex: 5,
-          color: '#9fc3ff', fontSize: 10, pointerEvents: 'none',
-          background: 'rgba(0,0,0,0.5)', padding: '2px 6px', borderRadius: 4,
-        }}>
-          穿透中 · {passthroughHotkey} 恢复
+        <div
+          title={`穿透中 · ${passthroughHotkey} 恢复`}
+          style={{
+            position: 'absolute', top: 30, left: 6, zIndex: 5,
+            maxWidth: 'calc(100% - 12px)', boxSizing: 'border-box',
+            color: '#9fc3ff', fontSize: 10, pointerEvents: 'none',
+            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+            background: 'rgba(0,0,0,0.5)', padding: '2px 6px', borderRadius: 4,
+          }}
+        >
+          {size.w < 150 ? passthroughHotkey : `穿透中 · ${passthroughHotkey} 恢复`}
         </div>
       )}
 
-      {/* 右上角小图标按钮 */}
-      <div style={{ position: 'absolute', top: 6, right: 6, display: 'flex', gap: 4, zIndex: 5 }}>
+      {/* 右上角小图标按钮（20px × 5 + 3px 间距 = 112px，在最小 120px 预览窗内也能完整显示） */}
+      <div style={{ position: 'absolute', top: 5, right: 5, display: 'flex', gap: 3, zIndex: 5 }}>
         <MiniBtn title={passthrough ? `穿透中（${passthroughHotkey} 恢复）` : '鼠标穿透'} onClick={handlePassthrough} active={passthrough}>🖱️</MiniBtn>
         <MiniBtn title={pinned ? '取消置顶' : '置顶'} onClick={handlePin} active={pinned}>📌</MiniBtn>
+        <MiniBtn title="重置缩放与位置 (0)" onClick={resetView}>↺</MiniBtn>
         <MiniBtn title="关闭" onClick={handleClose}>✕</MiniBtn>
         <MiniBtn title="删除" onClick={handleDelete}>🗑</MiniBtn>
       </div>
@@ -312,12 +376,13 @@ function MiniBtn({ title, onClick, active, children }: {
     <button
       title={title}
       onClick={(e) => { e.stopPropagation(); onClick(); }}
+      onDoubleClick={(e) => e.stopPropagation()}
       style={{
-        width: 22, height: 22, display: 'flex', alignItems: 'center', justifyContent: 'center',
+        width: 20, height: 20, display: 'flex', alignItems: 'center', justifyContent: 'center',
         background: active ? 'rgba(80,140,255,0.35)' : 'rgba(255,255,255,0.08)',
         border: active ? '1px solid rgba(120,170,255,0.6)' : '1px solid rgba(255,255,255,0.15)',
-        borderRadius: 4, color: active ? '#fff' : '#ddd', fontSize: 11, cursor: 'pointer', padding: 0,
-        lineHeight: 1,
+        borderRadius: 4, color: active ? '#fff' : '#ddd', fontSize: 10, cursor: 'pointer', padding: 0,
+        lineHeight: 1, flexShrink: 0,
       }}
     >
       {children}

@@ -85,7 +85,6 @@ pub fn capture_all_monitors() -> Result<DynamicImage, String> {
     let mut canvas = DynamicImage::new_rgba8(canvas_w, canvas_h);
 
     // 将各显示器截图合成
-    use image::GenericImageView;
     for (x, y, img) in &captures {
         let ox = (x - min_x) as u32;
         let oy = (y - min_y) as u32;
@@ -95,15 +94,23 @@ pub fn capture_all_monitors() -> Result<DynamicImage, String> {
     Ok(canvas)
 }
 
-/// 区域截图 — 从已捕获的全屏图中裁剪（越界安全，自动 clamp）
+/// 区域截图 — 从已捕获的全屏图中裁剪（越界安全，自动 clamp；
+/// 左/上越界时按 [x0,x1)∩[0,w) 计算大小，不会像旧实现那样把越界量算进宽度）
 pub fn crop_region(img: &DynamicImage, region: &CaptureRegion) -> DynamicImage {
     use image::GenericImageView;
     let (w, h) = img.dimensions();
-    let x = region.x.max(0).min(w as i32) as u32;
-    let y = region.y.max(0).min(h as i32) as u32;
-    let cw = region.width.min(w.saturating_sub(x)).max(1);
-    let ch = region.height.min(h.saturating_sub(y)).max(1);
-    img.crop_imm(x, y, cw, ch)
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    let x0 = region.x.clamp(0, w as i32) as u32;
+    let y0 = region.y.clamp(0, h as i32) as u32;
+    let x1 = (region.x as i64 + region.width as i64).clamp(0, w as i64) as u32;
+    let y1 = (region.y as i64 + region.height as i64).clamp(0, h as i64) as u32;
+    let cx = x0.min(w - 1);
+    let cy = y0.min(h - 1);
+    let cw = x1.saturating_sub(x0).max(1).min(w - cx);
+    let ch = y1.saturating_sub(y0).max(1).min(h - cy);
+    img.crop_imm(cx, cy, cw, ch)
 }
 
 /// 虚拟桌面信息 (物理像素坐标)
@@ -150,7 +157,6 @@ pub fn virtual_desktop_origin() -> (i32, i32) {
 /// 用 GDI BitBlt 捕获整个虚拟桌面 (物理像素, 约 50-100ms，远快于 xcap 的 WGC)
 /// 返回 (图像, 虚拟桌面物理坐标信息)。图像 (0,0) 对应物理桌面坐标 (info.x, info.y)。
 pub fn capture_virtual_desktop_gdi() -> Result<(DynamicImage, VirtualDesktopInfo), String> {
-    use windows::Win32::Foundation::*;
     use windows::Win32::Graphics::Gdi::*;
 
     // 物理包围盒（缓存，避免热路径反复枚举显示器）
@@ -169,8 +175,8 @@ pub fn capture_virtual_desktop_gdi() -> Result<(DynamicImage, VirtualDesktopInfo
 
         if let Err(e) = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, min_x, min_y, SRCCOPY | CAPTUREBLT) {
             SelectObject(hdc_mem, old);
-            DeleteObject(hbmp);
-            DeleteDC(hdc_mem);
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(hdc_mem);
             ReleaseDC(None, hdc_screen);
             return Err(format!("BitBlt 截屏失败: {:?}", e));
         }
@@ -199,8 +205,8 @@ pub fn capture_virtual_desktop_gdi() -> Result<(DynamicImage, VirtualDesktopInfo
         );
 
         SelectObject(hdc_mem, old);
-        DeleteObject(hbmp);
-        DeleteDC(hdc_mem);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(hdc_mem);
         ReleaseDC(None, hdc_screen);
 
         if lines != h {

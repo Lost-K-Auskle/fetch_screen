@@ -119,9 +119,9 @@ pub fn bring_to_front(hwnd: isize) -> Result<(), String> {
     let h = HWND(hwnd as *mut _);
     unsafe {
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
-            ShowWindow(h, SW_RESTORE);
+            let _ = ShowWindow(h, SW_RESTORE);
         }
-        SetForegroundWindow(h);
+        let _ = SetForegroundWindow(h);
         // 等待前台切换完成
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

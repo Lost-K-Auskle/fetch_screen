@@ -10,7 +10,7 @@ interface ScrollFramePayload {
 
 interface ScrollProgress {
   frame_count: number;
-  total_height: number;
+  total_height: number | null;
   max_length: number;
   preview_data_url?: string | null;
 }
@@ -71,15 +71,20 @@ export default function ScrollRegionFrame() {
     const { x, y, width: w, height: h } = payload;
     const csx = canvas.clientWidth / canvas.width;
     const lw = Math.max(2, 2 / csx);
-    const gap = lw; // 边框外扩量：整条边框都落在选区外
+    // 所有绘制统一额外外扩 4px 物理像素并把描边完全放在路径外侧：
+    // 透明叠加层会被屏幕 BitBlt 捕获，哪怕抗锯齿半像素渗入选区也会污染截帧基准帧。
+    const margin = 4 / csx;
+    const gap = margin + lw; // 边框路径到选区的距离（描边完全落在选区外）
+    const outer = gap + lw / 2;
 
-    // 主边框 —— 画在选区外侧，内边缘紧贴选区边界但不重叠
+    // 主边框 —— 画在选区外侧
     ctx.strokeStyle = '#4A90D9';
     ctx.lineWidth = lw;
-    ctx.strokeRect(x - gap, y - gap, w + gap * 2, h + gap * 2);
+    ctx.strokeRect(x - outer, y - outer, w + outer * 2, h + outer * 2);
 
-    // 四角加强角标 —— 向外伸出（原实现向内伸，会伸进截图区域）
+    // 四角加强角标 —— 同样画在选区外侧（在边框外侧再留 2px）
     const L = 22 / csx;
+    const co = outer + lw / 2 + 2 / csx;
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = Math.max(3, 3 / csx);
     const corners = [
@@ -89,10 +94,12 @@ export default function ScrollRegionFrame() {
       [x + w, y + h, 1, 1],
     ] as Array<[number, number, number, number]>;
     for (const [cx, cy, dx, dy] of corners) {
+      const px = cx + dx * co;
+      const py = cy + dy * co;
       ctx.beginPath();
-      ctx.moveTo(cx + dx * L, cy);
-      ctx.lineTo(cx, cy);
-      ctx.lineTo(cx, cy + dy * L);
+      ctx.moveTo(px + dx * L, py);
+      ctx.lineTo(px, py);
+      ctx.lineTo(px, py + dy * L);
       ctx.stroke();
     }
 
@@ -102,8 +109,8 @@ export default function ScrollRegionFrame() {
     const tw = ctx.measureText(label).width;
     const pad = 6 / csx;
     const lx = x;
-    const above = y - (24 / csx) - 2;
-    const labelY = above < 0 ? y + h + 2 : above;
+    const above = y - co - (24 / csx) - 2;
+    const labelY = above < 0 ? y + h + co + 2 : above;
     ctx.fillStyle = 'rgba(74, 144, 217, 0.9)';
     ctx.fillRect(lx, labelY, tw + pad * 2, 20 / csx);
     ctx.fillStyle = '#fff';
@@ -147,20 +154,44 @@ export default function ScrollRegionFrame() {
   );
 }
 
-/** 计算预览图位置：选区右侧，超出屏幕则放左侧 */
+/** 计算预览图位置（CSS 像素）：优先选区右侧/左侧，放不下则选区上方/下方，绝不与选区重叠 */
 function usePreviewStyle(payload: ScrollFramePayload | null, previewUrl: string | null): React.CSSProperties {
   if (!payload || !previewUrl) return { display: 'none' };
-  const { x, y, width: w, height: h, desktop_width: dw } = payload;
+  const { x, y, width: w, height: h, desktop_width: dw, desktop_height: dh } = payload;
+  // payload 是物理像素，窗口内布局是 CSS 像素 → 按窗口实际显示比例换算（修复高 DPI 错位）
+  const csx = window.innerWidth > 0 ? window.innerWidth / dw : 1;
+  const csy = window.innerHeight > 0 ? window.innerHeight / dh : 1;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
   const pw = 200;
   const gap = 12;
-  let px = x + w + gap;
-  if (px + pw > dw) px = x - pw - gap; // 右侧放不下 → 放左侧
-  const py = y;
-  const ph = Math.min(h, 400);
+  const header = 22; // 预览框上方标题条高度（top: -22）
+  const ph = Math.max(40, Math.min(h * csy, 400));
+  const sel = { left: x * csx, top: y * csy, right: (x + w) * csx, bottom: (y + h) * csy };
+
+  // 候选位置：右 / 左 / 上 / 下；整块预览（含标题）必须完全避开选区，
+  // 因为该浮层会被合成进 GDI 截帧（进入选区就会出现在长图里）。都放不下则隐藏预览。
+  let left: number | null = null;
+  let top: number | null = null;
+  if (sel.right + gap + pw <= vw) {
+    left = sel.right + gap;
+    top = Math.max(header, Math.min(sel.top, vh - ph));
+  } else if (sel.left - gap - pw >= 0) {
+    left = sel.left - gap - pw;
+    top = Math.max(header, Math.min(sel.top, vh - ph));
+  } else if (sel.top - gap - ph >= header) {
+    left = Math.max(0, Math.min(sel.left, vw - pw));
+    top = sel.top - gap - ph;
+  } else if (sel.bottom + gap + header + ph <= vh) {
+    left = Math.max(0, Math.min(sel.left, vw - pw));
+    top = sel.bottom + gap + header;
+  }
+  if (left === null || top === null) return { display: 'none' };
+
   return {
     position: 'absolute',
-    left: px,
-    top: py,
+    left,
+    top,
     width: pw,
     height: ph,
     pointerEvents: 'none',
